@@ -1,9 +1,10 @@
 import streamlit as st
 from google import genai
 import hmac
+import re
 
 st.set_page_config(
-    page_title="PL Vendas AI 2.1",
+    page_title="PL Vendas AI 2.2",
     page_icon="🛒",
     layout="wide"
 )
@@ -12,16 +13,16 @@ st.markdown("""
 <style>
 .stButton > button {
     width: 100%;
-    border-radius: 10px;
+    border-radius: 12px;
 }
 </style>
 """, unsafe_allow_html=True)
 
-st.title("🛒 PL VENDAS AI 2.1")
+st.title("🛒 PL VENDAS AI 2.2")
 st.caption("TikTok Shop | Kwai | Instagram")
 
 # =========================
-# PROTECAO DE ACESSO
+# SEGURANCA
 # =========================
 
 if "APP_PASSWORD" not in st.secrets:
@@ -29,6 +30,7 @@ if "APP_PASSWORD" not in st.secrets:
     st.stop()
 
 if not st.session_state.get("autorizado", False):
+
     senha = st.text_input(
         "Senha de acesso",
         type="password"
@@ -49,54 +51,88 @@ if not st.session_state.get("autorizado", False):
     st.stop()
 
 # =========================
-# CONEXAO GEMINI
+# CONFIGURACAO GEMINI
 # =========================
 
-@st.cache_resource
-def conectar():
-    chave = str(
-        st.secrets["GEMINI_API_KEY"]
+def obter_chave():
+    return str(
+        st.secrets.get("GEMINI_API_KEY", "")
     ).strip()
+
+
+def conectar():
+    chave = obter_chave()
+
+    if not chave:
+        raise ValueError("Chave de API vazia.")
 
     return genai.Client(api_key=chave)
 
 
-@st.cache_data(ttl=600)
-def listar_modelos():
-    client = conectar()
-    modelos = []
-
-    for modelo in client.models.list():
-        acoes = modelo.supported_actions or []
-        nome = modelo.name or ""
-
-        if (
-            "generateContent" in acoes
-            and "gemini" in nome.lower()
-            and "flash" in nome.lower()
-            and "image" not in nome.lower()
-            and "audio" not in nome.lower()
-            and "tts" not in nome.lower()
-            and "live" not in nome.lower()
-        ):
-            modelos.append(nome)
-
-    return sorted(set(modelos))
-
+# =========================
+# DIAGNOSTICO DE ERROS
+# =========================
 
 def mostrar_erro(e):
+
     codigo = getattr(e, "code", None)
     status = getattr(e, "status", None)
 
-    st.error("Falha na conexão com a IA.")
+    mensagem = str(
+        getattr(e, "message", None) or str(e)
+    )
+
+    chave = obter_chave()
+
+    if chave:
+        mensagem = mensagem.replace(
+            chave, "[CHAVE OCULTA]"
+        )
+
+    mensagem = re.sub(
+        r"AIza[A-Za-z0-9_-]+",
+        "[CHAVE OCULTA]",
+        mensagem
+    )
+
+    mensagem = re.sub(
+        r"(?i)(key=|api_key=|x-goog-api-key:)\s*[^&\s]+",
+        "[CREDENCIAL OCULTA]",
+        mensagem
+    )
+
+    st.error("Falha na conexão com Gemini.")
 
     st.write("Tipo:", type(e).__name__)
     st.write("Código:", codigo or "Indisponível")
     st.write("Status:", status or "Indisponível")
 
-    if codigo == 400:
+    st.subheader("Detalhes do erro")
+    st.text(mensagem)
+
+    texto = mensagem.lower()
+
+    if "api_key_invalid" in texto or \
+       "api key not valid" in texto:
+
         st.warning(
-            "Confira a chave e os parâmetros da API."
+            "O Google informou que a chave "
+            "de API não é válida."
+        )
+
+    elif "location" in texto or \
+         "country" in texto or \
+         "region" in texto:
+
+        st.warning(
+            "Possível restrição regional. "
+            "Verifique a região do servidor."
+        )
+
+    elif codigo == 400:
+        st.warning(
+            "Solicitação rejeitada pelo Google. "
+            "Confira os detalhes acima."
         )
 
     elif codigo == 401:
@@ -104,16 +140,17 @@ def mostrar_erro(e):
 
     elif codigo == 403:
         st.warning(
-            "Verifique as permissões da chave."
+            "Verifique as permissões do projeto."
         )
 
     elif codigo == 404:
-        st.warning("Modelo indisponível.")
+        st.warning(
+            "Modelo ou recurso indisponível."
+        )
 
     elif codigo == 429:
         st.warning(
-            "Cota ou limite de requisições atingido. "
-            "Confira sua cota gratuita."
+            "Limite de utilização ou cota atingida."
         )
 
     elif codigo == 503:
@@ -121,49 +158,88 @@ def mostrar_erro(e):
             "Serviço temporariamente indisponível."
         )
 
-    elif isinstance(e, KeyError):
-        st.warning(
-            "Confira as configurações dos Secrets."
+
+# =========================
+# LISTAGEM DE MODELOS
+# =========================
+
+def listar_modelos():
+
+    modelos = []
+
+    with conectar() as client:
+
+        for modelo in client.models.list():
+
+            nome = modelo.name or ""
+            acoes = modelo.supported_actions or []
+
+            if (
+                "generateContent" in acoes
+                and "gemini" in nome.lower()
+                and "flash" in nome.lower()
+                and "image" not in nome.lower()
+                and "audio" not in nome.lower()
+                and "tts" not in nome.lower()
+                and "live" not in nome.lower()
+            ):
+                modelos.append(nome)
+
+    return sorted(set(modelos))
+
+
+def escolher_modelo():
+
+    modelos = st.session_state.get(
+        "modelos", []
+    )
+
+    if not modelos:
+        modelos = listar_modelos()
+        st.session_state["modelos"] = modelos
+
+    if not modelos:
+        raise ValueError(
+            "Nenhum modelo Flash compatível."
         )
 
+    preferido = str(
+        st.secrets.get(
+            "GEMINI_MODEL",
+            "gemini-2.5-flash"
+        )
+    )
+
+    preferido = preferido.removeprefix("models/")
+
+    padrao = next(
+        (
+            m for m in modelos
+            if m.removeprefix("models/") == preferido
+        ),
+        modelos[0]
+    )
+
+    escolhido = st.session_state.get(
+        "modelo_escolhido",
+        padrao
+    )
+
+    if escolhido not in modelos:
+        escolhido = padrao
+
+    return escolhido
+
+
+# =========================
+# INTELIGENCIA ARTIFICIAL
+# =========================
 
 def gerar_ia(pedido):
+
     try:
-        if "GEMINI_API_KEY" not in st.secrets:
-            st.error("GEMINI_API_KEY não configurada.")
-            return
 
-        client = conectar()
-        modelos = listar_modelos()
-
-        if not modelos:
-            st.warning(
-                "Nenhum modelo Flash compatível encontrado."
-            )
-            return
-
-        preferido = str(
-            st.secrets.get(
-                "GEMINI_MODEL",
-                "gemini-2.5-flash"
-            )
-        )
-
-        escolhido = next(
-            (
-                m for m in modelos
-                if m.removeprefix("models/") == preferido
-            ),
-            modelos[0]
-        )
-
-        modelo = st.session_state.get(
-            "modelo_escolhido",
-            escolhido
-        )
-
-        if modelo not in modelos:
-            modelo = escolhido
+        modelo = escolher_modelo()
 
         instrucao = """
 Você é a PL Vendas AI.
@@ -175,32 +251,34 @@ TikTok Shop, Kwai e Instagram.
 Orçamento inicial: R$ 0.
 
 Responda em português.
-Forneça estratégias práticas e detalhadas.
-Priorize divulgação orgânica.
-Não invente preços, tendências ou vendas.
+Priorize estratégias gratuitas.
+Crie respostas práticas e organizadas.
+Não invente preços, vendas ou tendências.
 Não prometa ganhos garantidos.
+Não invente benefícios de produtos.
 Identifique publicidade de afiliados.
 Diferencie sugestões de dados comprovados.
 """
 
         with st.spinner("Inteligência artificial trabalhando..."):
-            resposta = client.models.generate_content(
-                model=modelo,
-                contents=instrucao + "\n" + pedido
-            )
+
+            with conectar() as client:
+
+                resposta = client.models.generate_content(
+                    model=modelo,
+                    contents=instrucao + "\n" + pedido
+                )
 
         resultado = resposta.text
 
         if resultado:
-            st.session_state["ultimo_resultado"] = resultado
-            st.markdown(resultado)
-            st.caption(f"Modelo utilizado: {modelo}")
 
-            st.download_button(
-                "Baixar resultado",
-                resultado,
-                file_name="pl_vendas_resultado.txt"
-            )
+            st.session_state["ultimo_resultado"] = resultado
+
+            st.success("Resposta gerada com sucesso!")
+            st.markdown(resultado)
+            st.caption(f"Modelo: {modelo}")
+
         else:
             st.warning("A IA não retornou texto.")
 
@@ -209,10 +287,11 @@ Diferencie sugestões de dados comprovados.
 
 
 # =========================
-# MENU PRINCIPAL
+# MENU
 # =========================
 
 menu = st.sidebar.radio("MENU", [
+
     "Painel",
     "Diagnóstico da IA",
     "Assistente IA",
@@ -222,8 +301,11 @@ menu = st.sidebar.radio("MENU", [
     "Criador de anúncios",
     "Gerador de hashtags",
     "Calendário de conteúdo",
-    "Calculadora de comissão"
+    "Calculadora de comissão",
+    "Último resultado"
+
 ])
+
 
 # =========================
 # PAINEL
@@ -251,16 +333,16 @@ if menu == "Painel":
         f"R$ {meta * 30:.2f}"
     )
 
-    st.success("PL Vendas AI 2.1 online!")
+    st.success("PL Vendas AI 2.2 online!")
 
-    st.caption(
-        "Metas financeiras não são ganhos garantidos."
-    )
-
-    st.write("Plataformas de trabalho:")
     st.write("🎵 TikTok Shop")
     st.write("🎬 Kwai")
     st.write("📸 Instagram")
+
+    st.caption(
+        "Metas não representam ganhos garantidos."
+    )
+
 
 # =========================
 # DIAGNOSTICO
@@ -268,30 +350,63 @@ if menu == "Painel":
 
 elif menu == "Diagnóstico da IA":
 
-    st.header("🔧 Diagnóstico da inteligência artificial")
+    st.header("🔧 Diagnóstico completo")
 
-    if "GEMINI_API_KEY" in st.secrets:
-        st.success("Chave de API configurada.")
+    chave = obter_chave()
+
+    if chave:
+
+        st.success("Chave encontrada nos Secrets.")
+
+        st.write(
+            "Quantidade de caracteres:",
+            len(chave)
+        )
+
+        if chave.startswith("AIza"):
+            st.success("Prefixo usual identificado.")
+        else:
+            st.info(
+                "A chave possui um prefixo diferente. "
+                "Confira no Google AI Studio."
+            )
+
+        if any(c.isspace() for c in chave):
+            st.warning(
+                "A chave contém espaços ou quebras de linha."
+            )
+
+        if '"' in chave or "'" in chave:
+            st.warning(
+                "A chave contém aspas adicionais."
+            )
+
+        st.caption(
+            "A presença da chave não confirma sua validade."
+        )
+
     else:
         st.error("Chave de API não encontrada.")
 
     if st.button("Testar conexão"):
 
+        st.session_state.pop("modelos", None)
+
         try:
-            modelos = listar_modelos()
 
-            if modelos:
-                st.success(
-                    "API respondeu à consulta de modelos!"
-                )
+            with st.spinner("Consultando o Google..."):
+                modelos = listar_modelos()
 
-                st.session_state["modelos"] = modelos
+            st.success("Google respondeu à consulta!")
 
-                st.write(
-                    "Modelos encontrados:",
-                    len(modelos)
-                )
-            else:
+            st.session_state["modelos"] = modelos
+
+            st.write(
+                "Modelos compatíveis:",
+                len(modelos)
+            )
+
+            if not modelos:
                 st.warning(
                     "Nenhum modelo Flash compatível."
                 )
@@ -302,6 +417,7 @@ elif menu == "Diagnóstico da IA":
     modelos = st.session_state.get("modelos", [])
 
     if modelos:
+
         modelo = st.selectbox(
             "Selecionar modelo",
             modelos
@@ -310,18 +426,20 @@ elif menu == "Diagnóstico da IA":
         st.session_state["modelo_escolhido"] = modelo
 
         if st.button("Testar resposta da IA"):
+
             gerar_ia(
                 "Responda somente: "
                 "PL Vendas AI conectada com sucesso!"
             )
 
     st.caption(
-        "Modelos disponíveis não garantem cota gratuita. "
-        "Não ative faturamento para este projeto."
+        "Não ative faturamento. "
+        "Modelos disponíveis não garantem cota gratuita."
     )
 
+
 # =========================
-# ASSISTENTE IA
+# ASSISTENTE
 # =========================
 
 elif menu == "Assistente IA":
@@ -333,10 +451,12 @@ elif menu == "Assistente IA":
     )
 
     if st.button("Perguntar à IA"):
+
         if pergunta.strip():
             gerar_ia(pergunta)
         else:
             st.warning("Digite uma pergunta.")
+
 
 # =========================
 # RADAR DE PRODUTOS
@@ -372,8 +492,7 @@ elif menu == "Radar de produtos":
     )
 
     st.info(
-        "Radar de sugestões. "
-        "Não consulta vendas em tempo real."
+        "Sugestões da IA, sem dados de vendas ao vivo."
     )
 
     if st.button("Buscar oportunidades"):
@@ -385,6 +504,7 @@ elif menu == "Radar de produtos":
             "ideias de vídeos sem aparecer e como "
             "validar demanda e comissão real."
         )
+
 
 # =========================
 # ANALISADOR DE PRODUTOS
@@ -419,19 +539,22 @@ elif menu == "Analisar produto":
     if st.button("Analisar produto"):
 
         if produto.strip():
+
             gerar_ia(
-                f"Analise o produto {produto}. "
+                f"Analise {produto}. "
                 f"Preço: R$ {preco}. "
                 f"Comissão: {taxa}%. "
                 f"Detalhes: {detalhes}. "
-                "Avalie potencial de divulgação, "
-                "público, riscos e estratégias."
+                "Avalie público, riscos, potencial "
+                "de divulgação e estratégias."
             )
+
         else:
             st.warning("Informe o produto.")
 
+
 # =========================
-# GERADOR DE ROTEIROS
+# ROTEIROS
 # =========================
 
 elif menu == "Gerador de roteiros":
@@ -467,20 +590,23 @@ elif menu == "Gerador de roteiros":
     if st.button("Gerar roteiros"):
 
         if produto.strip():
+
             gerar_ia(
                 f"Crie 3 roteiros para {produto}. "
                 f"Benefícios: {detalhes}. "
                 f"Plataforma: {plataforma}. "
                 f"Duração: {duracao}. "
                 f"Estilo: {estilo}. "
-                "Inclua gancho inicial, cenas, "
-                "narração, legenda e chamada para ação."
+                "Inclua gancho, cenas, narração, "
+                "legenda e chamada para ação."
             )
+
         else:
             st.warning("Informe o produto.")
 
+
 # =========================
-# CRIADOR DE ANUNCIOS
+# ANUNCIOS
 # =========================
 
 elif menu == "Criador de anúncios":
@@ -498,15 +624,18 @@ elif menu == "Criador de anúncios":
     if st.button("Criar anúncios"):
 
         if produto.strip():
+
             gerar_ia(
                 f"Crie 5 anúncios para {produto}. "
                 f"Detalhes: {detalhes}. "
                 f"Link: {link}. "
-                "Inclua títulos, descrições, "
-                "legendas, CTA e aviso de afiliado."
+                "Inclua títulos, descrições, legendas, "
+                "CTA e aviso de afiliado."
             )
+
         else:
             st.warning("Informe o produto.")
+
 
 # =========================
 # HASHTAGS
@@ -519,21 +648,24 @@ elif menu == "Gerador de hashtags":
     nicho = st.text_input("Produto ou nicho")
 
     plataforma = st.selectbox(
-        "Plataforma",
+        "Rede social",
         ["TikTok Shop", "Kwai", "Instagram"]
     )
 
     if st.button("Gerar hashtags"):
 
         if nicho.strip():
+
             gerar_ia(
                 f"Sugira 15 hashtags relevantes "
                 f"para {nicho} no {plataforma}. "
                 "Separe por categoria e intenção "
                 "de compra. Não invente popularidade."
             )
+
         else:
             st.warning("Informe o nicho.")
+
 
 # =========================
 # CALENDARIO
@@ -553,6 +685,7 @@ elif menu == "Calendário de conteúdo":
     if st.button("Criar calendário"):
 
         if nicho.strip():
+
             gerar_ia(
                 f"Crie um calendário de {dias} dias "
                 f"para divulgar {nicho} no TikTok Shop, "
@@ -560,8 +693,10 @@ elif menu == "Calendário de conteúdo":
                 "roteiro, legenda e chamada para ação. "
                 "Priorize conteúdo sem investimento."
             )
+
         else:
             st.warning("Informe o nicho.")
+
 
 # =========================
 # CALCULADORA
@@ -614,6 +749,33 @@ elif menu == "Calculadora de comissão":
         "Projeções antes de custos e estornos."
     )
 
+
+# =========================
+# ULTIMO RESULTADO
+# =========================
+
+elif menu == "Último resultado":
+
+    st.header("📄 Último resultado")
+
+    resultado = st.session_state.get(
+        "ultimo_resultado", ""
+    )
+
+    if resultado:
+
+        st.markdown(resultado)
+
+        st.download_button(
+            "Baixar resultado",
+            resultado,
+            file_name="pl_vendas_resultado.txt"
+        )
+
+    else:
+        st.info("Nenhum resultado nesta sessão.")
+
+
 # =========================
 # SAIR
 # =========================
@@ -623,4 +785,4 @@ if st.sidebar.button("Sair"):
     st.rerun()
 
 st.divider()
-st.caption("PL Vendas AI | Versão 2.1")
+st.caption("PL Vendas AI | Versão 2.2")
